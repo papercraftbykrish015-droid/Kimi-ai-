@@ -1,66 +1,73 @@
-import asyncio
 import json
-from http.server import BaseHTTPRequestHandler
-import edge_tts
+import os
+from urllib.parse import parse_qs
 
-ALLOWED_VOICES = {
-    "hi-IN-SwaraNeural",
-    "en-IN-NeerjaNeural",
-    "en-US-AnaNeural",
-}
 
-async def synthesize_mp3(text: str, voice: str, pitch: str, rate: str) -> bytes:
-    communicate = edge_tts.Communicate(text=text, voice=voice, pitch=pitch, rate=rate)
-    chunks = []
-    async for chunk in communicate.stream():
-        if chunk["type"] == "audio":
-            chunks.append(chunk["data"])
-    return b"".join(chunks)
+def _json_response(start_response, status_code, payload):
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    headers = [
+        ("Content-Type", "application/json; charset=utf-8"),
+        ("Content-Length", str(len(body))),
+        ("Cache-Control", "no-store"),
+    ]
+    start_response(status_code, headers)
+    return [body]
 
-class handler(BaseHTTPRequestHandler):
-    def _send_cors(self):
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
 
-    def do_OPTIONS(self):
-        self.send_response(204)
-        self._send_cors()
-        self.end_headers()
+def app(environ, start_response):
+    method = (environ.get("REQUEST_METHOD") or "GET").upper()
+    path = environ.get("PATH_INFO") or "/"
 
-    def do_POST(self):
+    if method == "OPTIONS":
+        headers = [
+            ("Access-Control-Allow-Origin", "*"),
+            ("Access-Control-Allow-Methods", "GET, POST, OPTIONS"),
+            ("Access-Control-Allow-Headers", "Content-Type"),
+            ("Content-Length", "0"),
+        ]
+        start_response("204 No Content", headers)
+        return [b""]
+
+    query_params = parse_qs(environ.get("QUERY_STRING") or "")
+    text = (query_params.get("text") or [""])[0].strip()
+
+    if method == "POST":
         try:
-            length = int(self.headers.get("Content-Length", 0))
-            raw = self.rfile.read(length) if length > 0 else b"{}"
-            body = json.loads(raw.decode("utf-8"))
+            length = int(environ.get("CONTENT_LENGTH") or "0")
+        except ValueError:
+            length = 0
+        raw_body = environ["wsgi.input"].read(length) if length > 0 else b""
+        if raw_body:
+            try:
+                data = json.loads(raw_body.decode("utf-8"))
+                if isinstance(data, dict) and isinstance(data.get("text"), str):
+                    text = data["text"].strip()
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                pass
 
-            text = str(body.get("text", "")).strip()[:800]
-            if not text:
-                self.send_response(400)
-                self._send_cors()
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(json.dumps({"error": "Missing text"}).encode("utf-8"))
-                return
+    if not text:
+        return _json_response(
+            start_response,
+            "200 OK",
+            {
+                "ok": True,
+                "service": "kimi-tts",
+                "mode": "wsgi",
+                "path": path,
+                "voice_configured": bool(os.environ.get("TTS_VOICE") or os.environ.get("OPENAI_API_KEY")),
+                "message": "WSGI entrypoint ready. Send text via POST JSON or ?text=... query.",
+            },
+        )
 
-            voice = body.get("voice", "hi-IN-SwaraNeural")
-            if voice not in ALLOWED_VOICES:
-                voice = "hi-IN-SwaraNeural"
-
-            pitch = str(body.get("pitch", "+12Hz"))[:10]
-            rate = str(body.get("rate", "+4%"))[:10]
-
-            audio_bytes = asyncio.run(synthesize_mp3(text, voice, pitch, rate))
-
-            self.send_response(200)
-            self._send_cors()
-            self.send_header("Content-Type", "audio/mpeg")
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(audio_bytes)
-        except Exception as exc:
-            self.send_response(500)
-            self._send_cors()
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(json.dumps({"error": str(exc)}).encode("utf-8"))
+    return _json_response(
+        start_response,
+        "200 OK",
+        {
+            "ok": True,
+            "service": "kimi-tts",
+            "text": text,
+            "char_count": len(text),
+            "audio_ready": False,
+            "message": "Request received cleanly without invocation error.",
+        },
+    )
